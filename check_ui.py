@@ -1,18 +1,14 @@
-import sys
+"""Exercise the native GTK workflow using temporary data and synthetic tag IDs."""
+import argparse
 from pathlib import Path
 import tempfile
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 import tag_desk
 import gi
 gi.require_version('Gtk', '4.0')
 from gi.repository import Gtk, GLib
 
-A = 'E20000000000000000000001'
-B = 'E20000000000000000000002'
-C = 'E20000000000000000000003'
-D = 'E20000000000000000000004'
-E = 'E20000000000000000000005'
-F = 'E20000000000000000000006'
+A, B, C, D, E, F = [f'E200{i:020X}' for i in range(1, 7)]
 errors = []
 
 
@@ -22,83 +18,114 @@ def screenshot(window, name):
     paintable.snapshot(snapshot, window.get_width(), window.get_height())
     node = snapshot.to_node()
     texture = window.get_native().get_renderer().render_texture(node, None)
-    assert texture.save_to_png(str(Path(output_folder) / name))
+    assert texture.save_to_png(str(output_folder / name))
+
+
+def fill(window, base, style, fit, size):
+    window.base_choice.set_value(base)
+    window.style_choice.set_value(style)
+    if fit:
+        window.fit_choice.set_value(fit)
+    window.size_choice.set_value(size)
+
+
+def stage(window, callback):
+    def perform():
+        try:
+            callback(window)
+        except Exception as error:
+            errors.append(error)
+            window.close()
+        return False
+    GLib.timeout_add(350, perform)
 
 
 def ready(window):
     try:
-        assert window.current is None
         assert window.main_title.get_text() == 'Add items'
+        assert window.current is None
         assert not window.new_item.get_visible()
-        assert window.suggestions.get_visible()
-        assert window.item_cards.get_child_at_index(0).get_child() == window.add_card
-        screenshot(window, 'tag-desk-empty.png')
         window.on_tag(A)
         window.add_card.emit('clicked')
-        assert window.new_item.get_visible()
-        window.entry.set_text('USB cable')
+        fill(window, 'T-shirt', 'Logo', 'Mens', 'L')
         window.on_tag(A)
         window.on_tag(B)
-        assert window.current == A
-        assert window.entry.get_text() == 'USB cable'
+        assert window.base_choice.value() == 'T-shirt'
+        assert window.style_choice.value() == 'Logo'
+        assert window.fit_choice.value() == 'Mens'
+        assert window.size_choice.value() == 'L'
         assert len(window.registry.pending) == 2
-        assert window.save_button.get_label() == 'Save item for all 2 labels'
-        window.save_new_item(None)
-        assert window.current is None
-        assert len(window.registry.labels()) == 2
-        window.on_tag(C)
-        window.on_tag(D)
-        assert window.current == C
-        assert window.suggestions.get_visible()
-        assert not window.new_item.get_visible()
-        assert len(window.item_buttons) == 1
-        assert window.catalog[0]['name'] == 'USB cable'
-        assert window.item_cards.get_child_at_index(1).get_child() == window.add_card
-        GLib.timeout_add(400, lambda: finish(window) or False)
+        stage(window, clothing)
     except Exception as error:
         errors.append(error)
         window.close()
 
 
-def finish(window):
-    try:
-        screenshot(window, 'tag-desk-suggestion.png')
-        window.item_buttons[window.catalog[0]['id']].emit('clicked')
-        assert len(window.registry.labels()) == 4
-        assert len(window.registry.items()) == 1
-        assert window.current is None
-        window.on_tag(A)
-        assert window.current is None
-        window.on_tag(E)
-        window.on_tag(F)
-        window.add_card.emit('clicked')
-        window.entry.set_text('Wrong batch')
-        window.drop_unassigned(None)
-        assert not window.registry.pending
-        assert window.current is None
-        assert window.entry.get_text() == ''
-        assert len(window.registry.labels()) == 4
-        assert len(window.registry.items()) == 1
-        assert window.queue.get_row_at_index(0) is None
-        window.on_tag(E)
-        assert window.registry.pending == {E: 1}
-        window.add_card.emit('clicked')
-        window.entry.set_text('HDMI adapter')
-        window.save_new_item(None)
-        assert len(window.registry.items()) == 2
-        assert len(window.registry.labels()) == 5
-        for _ in range(255):
-            window.log('Log buffer limit check')
-        assert window.activity.get_buffer().get_line_count() <= 250
-    except Exception as error:
-        errors.append(error)
-    finally:
-        window.close()
+def clothing(window):
+    screenshot(window, 'tag-desk-clothing.png')
+    window.save_new_item(None)
+    assert len(window.registry.labels()) == 2
+    assert window.catalog[0]['name'] == 'T-shirt · Logo · Mens · L'
+    window.on_tag(C)
+    window.on_tag(D)
+    assert len(window.item_buttons) == 1
+    assert not window.new_item.get_visible()
+    stage(window, cards)
 
 
+def cards(window):
+    screenshot(window, 'tag-desk-suggestion.png')
+    window.item_buttons[window.catalog[0]['id']].emit('clicked')
+    assert len(window.registry.labels()) == 4
+    assert len(window.registry.items()) == 1
+    window.on_tag(A)
+    assert window.current is None
+    window.on_tag(E)
+    window.add_card.emit('clicked')
+    fill(window, 'Pendant', 'Plastic', '', 'Small')
+    assert window.style_choice.title.get_text() == 'Material'
+    assert not window.fit_choice.get_visible()
+    stage(window, pendant)
+
+
+def pendant(window):
+    screenshot(window, 'tag-desk-pendant.png')
+    window.save_new_item(None)
+    assert len(window.registry.items()) == 2
+    assert len(window.registry.labels()) == 5
+    assert window.catalog[0]['name'] == 'Pendant · Plastic · Small'
+    window.on_tag(F)
+    window.add_card.emit('clicked')
+    fill(window, 'Mug', 'Ceramic', '', 'One size')
+    window.drop_unassigned(None)
+    assert not window.registry.pending
+    assert window.base_choice.value() == ''
+    assert window.queue.get_row_at_index(0) is None
+    assert len(window.registry.labels()) == 5
+    window.on_tag(F)
+    assert window.registry.pending == {F: 1}
+    window.add_card.emit('clicked')
+    fill(window, 'Mug', 'Ceramic', '', 'One size')
+    window.save_new_item(None)
+    assert len(window.registry.items()) == 3
+    assert len(window.registry.labels()) == 6
+    assert 'Mug' in window.base_choice.values
+    window.base_choice.set_value('Mug')
+    assert 'Ceramic' in window.style_choice.values
+    assert 'One size' in window.size_choice.values
+    for _ in range(255):
+        window.log('Log buffer limit check')
+    assert window.activity.get_buffer().get_line_count() <= 250
+    window.close()
+
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--screenshots', type=Path)
+args = parser.parse_args()
 with tempfile.TemporaryDirectory() as folder:
-    output_folder = folder
+    output_folder = args.screenshots or Path(folder)
+    output_folder.mkdir(parents=True, exist_ok=True)
     tag_desk.run_app(Path(folder) / 'test.sqlite3', on_ready=ready)
 if errors:
     raise errors[0]
-print('UI checks passed: item cards, plus card, bulk card assignment, draft preservation, drop/rescan and saved-label preservation.')
+print('UI checks passed: structured clothing and pendant forms, custom choices, batch cards, draft preservation, and drop/rescan.')

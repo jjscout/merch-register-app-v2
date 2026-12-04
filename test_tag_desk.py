@@ -1,5 +1,6 @@
 """Run with: python3 -m unittest discover -s outputs -p test_tag_desk.py"""
 from pathlib import Path
+import sqlite3
 import tempfile
 import unittest
 
@@ -10,6 +11,78 @@ B = "E20000000000000000000002"
 
 
 class RegistryTest(unittest.TestCase):
+    def test_structured_clothing_and_pendant_variants(self):
+        registry = Registry(":memory:")
+        examples = [
+            ({"base_type": "T-shirt", "style": "Logo", "fit": "Mens", "size": "L"},
+             "T-shirt · Logo · Mens · L"),
+            ({"base_type": "Tank top", "style": "Acaphella", "fit": "Womens", "size": "S"},
+             "Tank top · Acaphella · Womens · S"),
+            ({"base_type": "Pendant", "style": "Plastic", "size": "Small"},
+             "Pendant · Plastic · Small"),
+        ]
+        for index, (attributes, name) in enumerate(examples):
+            tag = f"E200{index:020X}"
+            registry.receive(tag)
+            self.assertEqual(registry.assign_many([tag], attributes=attributes), name)
+            item = next(row for row in registry.items() if row["name"] == name)
+            self.assertEqual(item["base_type"], attributes["base_type"])
+            self.assertEqual(item["style"], attributes["style"])
+            self.assertEqual(item["fit"], attributes.get("fit", ""))
+            self.assertEqual(item["size"], attributes["size"])
+        registry.db.close()
+
+    def test_variants_reuse_normalized_fields_and_existing_cards(self):
+        registry = Registry(":memory:")
+        registry.receive(A)
+        attributes = {"base_type": " T-shirt ", "style": "Logo", "fit": "Mens", "size": "L"}
+        registry.assign_many([A], attributes=attributes)
+        registry.receive(B)
+        registry.assign_many([B], attributes={key: value.lower() for key, value in attributes.items()})
+        self.assertEqual(len(registry.items()), 1)
+        item = registry.items()[0]
+        tag = "E20000000000000000000003"
+        registry.receive(tag)
+        registry.assign_many([tag], item_id=item["id"])
+        self.assertEqual(len(registry.items()), 1)
+        self.assertEqual(len(registry.labels()), 3)
+        self.assertEqual(registry.lookup(tag)["name"], item["name"])
+        registry.db.close()
+
+    def test_incomplete_variant_keeps_pending_labels(self):
+        registry = Registry(":memory:")
+        registry.receive(A)
+        attributes = {"base_type": "T-shirt", "style": "Logo", "fit": "Mens", "size": "L"}
+        for missing in attributes:
+            with self.assertRaises(ValueError):
+                registry.assign_many([A], attributes={**attributes, missing: ""})
+            self.assertIn(A, registry.pending)
+            self.assertFalse(registry.items())
+        registry.db.close()
+
+    def test_legacy_database_migrates_without_renaming_saved_items(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "legacy.sqlite3"
+            db = sqlite3.connect(path)
+            db.executescript("""
+                CREATE TABLE items(id INTEGER PRIMARY KEY,name TEXT NOT NULL,
+                    name_key TEXT NOT NULL UNIQUE,last_used TEXT NOT NULL);
+                CREATE TABLE labels(tag TEXT PRIMARY KEY,item_id INTEGER NOT NULL REFERENCES items(id),
+                    created TEXT NOT NULL,last_seen TEXT NOT NULL,reads INTEGER NOT NULL);
+                INSERT INTO items VALUES(7,'Original item','original item','2026-12-04');
+            """)
+            db.execute("INSERT INTO labels VALUES(?,7,'2026-12-04','2026-12-04',3)", (A,))
+            db.commit()
+            db.close()
+            registry = Registry(path)
+            self.assertEqual(registry.lookup(A)["name"], "Original item")
+            self.assertIsNone(registry.items()[0]["base_type"])
+            registry.receive(B)
+            registry.assign_many([B], item_id=7)
+            self.assertEqual(len(registry.items()), 1)
+            self.assertEqual(len(registry.labels()), 2)
+            registry.db.close()
+
     def test_registration_reuse_repeats_and_restart(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "items.sqlite3"

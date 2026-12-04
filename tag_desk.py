@@ -32,6 +32,11 @@ class Registry:
                 tag TEXT PRIMARY KEY, item_id INTEGER NOT NULL REFERENCES items(id),
                 created TEXT NOT NULL, last_seen TEXT NOT NULL, reads INTEGER NOT NULL);
         """)
+        columns = {row["name"] for row in self.db.execute("PRAGMA table_info(items)")}
+        with self.db:
+            for column in ("base_type", "style", "fit", "size"):
+                if column not in columns:
+                    self.db.execute(f"ALTER TABLE items ADD COLUMN {column} TEXT")
         self.pending = {}
         self.counts = Counter()
 
@@ -63,22 +68,43 @@ class Registry:
     def assign(self, tag, name):
         return self.assign_many([tag], name)
 
-    def assign_many(self, tags, name):
+    def assign_many(self, tags, name=None, *, attributes=None, item_id=None):
         tags = tuple(dict.fromkeys(tags))
-        name = " ".join(name.split())
-        if not name:
+        if not tags or any(tag not in self.pending for tag in tags):
+            raise ValueError("Scan at least one unassigned label first.")
+        values = {field: None for field in ("base_type", "style", "fit", "size")}
+        if attributes is not None:
+            values = {field: " ".join((attributes.get(field) or "").split())
+                      for field in values}
+            for field, label in (("base_type", "base type"), ("style", "style or material"),
+                                 ("size", "size")):
+                if not values[field]:
+                    raise ValueError(f"Choose a {label}.")
+            if values["base_type"].casefold() in ("t-shirt", "tank top") and not values["fit"]:
+                raise ValueError("Choose a fit.")
+            name = " · ".join(value for value in values.values() if value)
+            key = "variant:" + json.dumps([value.casefold() for value in values.values()],
+                                          ensure_ascii=False, separators=(",", ":"))
+        else:
+            name = " ".join((name or "").split())
+            key = name.casefold()
+        if item_id is None and not name:
             raise ValueError("Enter an item name.")
         if len(name) > 200:
             raise ValueError("Use an item name of 200 characters or fewer.")
-        if not tags or any(tag not in self.pending for tag in tags):
-            raise ValueError("Scan at least one unassigned label first.")
         now = timestamp()
         with self.db:
-            self.db.execute("""INSERT INTO items(name,name_key,last_used) VALUES(?,?,?)
-                ON CONFLICT(name_key) DO UPDATE SET last_used=excluded.last_used""",
-                (name, name.casefold(), now))
-            item = self.db.execute("SELECT id,name FROM items WHERE name_key=?",
-                                   (name.casefold(),)).fetchone()
+            if item_id is not None:
+                item = self.db.execute("SELECT id,name FROM items WHERE id=?", (item_id,)).fetchone()
+                if item is None:
+                    raise ValueError("Choose an existing item.")
+                self.db.execute("UPDATE items SET last_used=? WHERE id=?", (now, item_id))
+            else:
+                self.db.execute("""INSERT INTO items(name,name_key,last_used,base_type,style,fit,size)
+                    VALUES(?,?,?,?,?,?,?)
+                    ON CONFLICT(name_key) DO UPDATE SET last_used=excluded.last_used""",
+                    (name, key, now, *values.values()))
+                item = self.db.execute("SELECT id,name FROM items WHERE name_key=?", (key,)).fetchone()
             self.db.executemany("INSERT INTO labels VALUES(?,?,?,?,?)",
                                 [(tag, item["id"], now, now, self.pending[tag]) for tag in tags])
         for tag in tags:
@@ -97,6 +123,59 @@ def run_app(db_path, on_ready=None, auto_connect=False):
     import gi
     gi.require_version("Gtk", "4.0")
     from gi.repository import Gtk, GLib, Gio, Gdk
+
+    class Choice(Gtk.Box):
+        def __init__(self, title):
+            super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=4, hexpand=True)
+            self.title = Gtk.Label(label=title, xalign=0)
+            self.append(self.title)
+            self.dropdown = Gtk.DropDown.new_from_strings(["Choose…", "Other…"])
+            self.dropdown.update_property([Gtk.AccessibleProperty.LABEL], [title])
+            self.append(self.dropdown)
+            self.custom = Gtk.Entry(placeholder_text=f"New {title.lower()}", max_length=80)
+            self.custom.set_visible(False)
+            self.append(self.custom)
+            self.values = []
+            self.updating = False
+            self.on_change = None
+            self.dropdown.connect("notify::selected", self.changed)
+            self.custom.connect("changed", self.changed)
+
+        def value(self):
+            index = self.dropdown.get_selected()
+            if 1 <= index <= len(self.values):
+                return self.values[index - 1]
+            return self.custom.get_text().strip() if index == len(self.values) + 1 else ""
+
+        def changed(self, *_args):
+            if self.updating:
+                return
+            self.custom.set_visible(self.dropdown.get_selected() == len(self.values) + 1)
+            if self.on_change:
+                self.on_change()
+
+        def set_options(self, values, preserve=False):
+            previous = self.value() if preserve else ""
+            self.updating = True
+            self.values = list(dict.fromkeys(value for value in values if value))
+            self.dropdown.set_model(Gtk.StringList.new(["Choose…", *self.values, "Other…"]))
+            self.custom.set_text("")
+            self.dropdown.set_selected(0)
+            self.updating = False
+            self.set_value(previous)
+
+        def set_value(self, value):
+            self.updating = True
+            self.custom.set_text("")
+            if not value:
+                self.dropdown.set_selected(0)
+            elif value in self.values:
+                self.dropdown.set_selected(self.values.index(value) + 1)
+            else:
+                self.custom.set_text(value)
+                self.dropdown.set_selected(len(self.values) + 1)
+            self.updating = False
+            self.changed()
 
     class Window(Gtk.ApplicationWindow):
         def __init__(self, app):
@@ -163,9 +242,17 @@ def run_app(db_path, on_ready=None, auto_connect=False):
                 max_content_height=300, propagate_natural_height=True))
             right.append(self.suggestions)
             self.new_item = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-            self.entry = Gtk.Entry(placeholder_text="Item name", max_length=200)
-            self.entry.connect("activate", self.save_new_item)
-            self.new_item.append(self.entry)
+            self.fields = Gtk.Grid(column_spacing=12, row_spacing=12, column_homogeneous=True)
+            self.base_choice = Choice("Base type")
+            self.style_choice = Choice("Style")
+            self.fit_choice = Choice("Fit")
+            self.size_choice = Choice("Size")
+            self.fields.attach(self.base_choice, 0, 0, 1, 1)
+            self.fields.attach(self.style_choice, 1, 0, 1, 1)
+            self.fields.attach(self.fit_choice, 0, 1, 1, 1)
+            self.fields.attach(self.size_choice, 1, 1, 1, 1)
+            self.base_choice.on_change = self.base_changed
+            self.new_item.append(self.fields)
             self.save_button = Gtk.Button(label="Save item", css_classes=["suggested-action"])
             self.save_button.connect("clicked", self.save_new_item)
             self.new_item.append(self.save_button)
@@ -204,7 +291,7 @@ def run_app(db_path, on_ready=None, auto_connect=False):
                 content.append(Gtk.Label(label=item["name"], xalign=0, wrap=True,
                     max_width_chars=20, hexpand=True, css_classes=["heading"]))
                 card.set_child(content)
-                card.connect("clicked", lambda _button, name=item["name"]: self.assign(name))
+                card.connect("clicked", lambda _button, item_id=item["id"]: self.assign(item_id=item_id))
                 card.set_sensitive(bool(self.registry.pending))
                 self.item_buttons[item["id"]] = card
                 self.item_cards.insert(card, -1)
@@ -221,6 +308,38 @@ def run_app(db_path, on_ready=None, auto_connect=False):
             self.add_card.connect("clicked", self.show_new_item)
             self.add_card.set_sensitive(bool(self.registry.pending))
             self.item_cards.insert(self.add_card, -1)
+            self.base_choice.set_options(self.options("base_type", ["T-shirt", "Tank top", "Pendant"]),
+                                         preserve=True)
+
+        def options(self, field, defaults, base=None):
+            values = list(defaults)
+            for item in self.catalog:
+                if base is None or (item["base_type"] or "").casefold() == base.casefold():
+                    if item[field] and item[field] not in values:
+                        values.append(item[field])
+            return values
+
+        def base_changed(self):
+            base = self.base_choice.value()
+            clothing = base.casefold() in ("t-shirt", "tank top")
+            pendant = base.casefold() == "pendant"
+            self.style_choice.title.set_text("Material" if pendant else "Style")
+            self.style_choice.dropdown.update_property(
+                [Gtk.AccessibleProperty.LABEL], ["Material" if pendant else "Style"])
+            styles = ["Plastic"] if pendant else ["Logo", "Acaphella"] if clothing else []
+            self.style_choice.set_options(self.options("style", styles, base))
+            self.fit_choice.set_visible(bool(base) and not pendant)
+            self.fields.remove(self.size_choice)
+            self.fields.attach(self.size_choice, 0 if pendant else 1, 1, 2 if pendant else 1, 1)
+            self.fit_choice.title.set_text("Fit" if clothing else "Fit (optional)")
+            self.fit_choice.set_options(self.options("fit", ["Mens", "Womens", "Unisex"], base))
+            sizes = ["Small", "Medium", "Large"] if pendant else ["XS", "S", "M", "L", "XL", "XXL"] if clothing else []
+            self.size_choice.set_options(self.options("size", sizes, base))
+            for choice in (self.style_choice, self.fit_choice, self.size_choice):
+                choice.set_sensitive(bool(base))
+
+        def reset_form(self):
+            self.base_choice.set_value("")
 
         def refresh_queue(self):
             for tag in tuple(self.queue_rows):
@@ -244,7 +363,7 @@ def run_app(db_path, on_ready=None, auto_connect=False):
             self.drop_button.set_sensitive(bool(self.registry.pending))
             if self.current not in self.registry.pending:
                 self.current = next(iter(self.registry.pending), None)
-                self.entry.set_text("")
+                self.reset_form()
                 self.notice.set_text("")
                 self.refresh_editor()
             else:
@@ -265,15 +384,18 @@ def run_app(db_path, on_ready=None, auto_connect=False):
 
         def show_new_item(self, _button):
             self.new_item.set_visible(True)
-            self.entry.grab_focus()
+            self.base_choice.dropdown.grab_focus()
 
         def save_new_item(self, _widget):
-            self.assign(self.entry.get_text())
+            self.assign(attributes={"base_type": self.base_choice.value(),
+                "style": self.style_choice.value(),
+                "fit": self.fit_choice.value() if self.fit_choice.get_visible() else "",
+                "size": self.size_choice.value()})
 
-        def assign(self, name):
+        def assign(self, name=None, *, item_id=None, attributes=None):
             tags = tuple(self.registry.pending)
             try:
-                name = self.registry.assign_many(tags, name)
+                name = self.registry.assign_many(tags, name, item_id=item_id, attributes=attributes)
             except (ValueError, sqlite3.Error) as error:
                 self.notice.set_text(str(error))
                 return

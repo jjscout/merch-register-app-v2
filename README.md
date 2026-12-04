@@ -2,7 +2,15 @@
 
 A native Linux desktop app for registering RFID labels against item names. The app is called **Tag Desk**, with a minimal **Add items** screen.
 
-Scan one or more labels, then click an existing item card to assign the whole unassigned batch to that item. Click the large **+** card to create a new item name. Repeated reads update the count without creating extra labels or interrupting a typed name.
+Scan one or more labels, then click an existing item card to assign the whole unassigned batch to that item. Click the large **+** card to create a variant using **Base type**, **Style / material**, **Fit**, and **Size**. Repeated reads update the count without creating extra labels or interrupting your choices.
+
+For example:
+
+- T-shirt → Logo → Mens → L
+- Tank top → Acaphella → Womens → S
+- Pendant → Plastic → Small (no fit field)
+
+The fields offer common choices and an **Other…** option. Custom choices are remembered after saving. Identical variants reuse the same item; size or fit differences create separate cards. Older free-text items remain available and existing databases are migrated without renaming their items.
 
 If the wrong labels enter the batch, **Drop unassigned** clears it so you can rescan the correct labels. Dropped labels are not blacklisted. Saved assignments remain in the local database.
 
@@ -37,6 +45,12 @@ python3 install_desktop.py
 ```
 
 Then search for **Tag Desk** in your application launcher. Rerun the installer if you move the checkout.
+
+To keep using a database from an earlier installation, pass its path to the installer:
+
+```bash
+python3 install_desktop.py --database /absolute/path/to/inventory.sqlite3
+```
 
 ## Reader selection and limits
 
@@ -75,6 +89,8 @@ The native UI check needs a graphical session. It uses a temporary database and 
 ```bash
 python3 check_ui.py
 ```
+
+To keep rendered UI screenshots, add `--screenshots /path/to/screenshots`.
 
 ## Files
 
