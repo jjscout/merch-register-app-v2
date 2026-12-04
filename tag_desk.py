@@ -12,6 +12,8 @@ import subprocess
 import sys
 from zoneinfo import ZoneInfo
 
+from item_schema import DEFAULT_SCHEMA, clean, load_schema
+
 ROOT = Path(__file__).resolve().parent
 
 
@@ -19,8 +21,21 @@ def timestamp():
     return datetime.now(ZoneInfo("Asia/Jerusalem")).isoformat(timespec="seconds")
 
 
+def variant_key(values):
+    return "variant:" + json.dumps({key: clean(value).casefold() for key, value in values.items()
+                                   if clean(value)}, sort_keys=True, ensure_ascii=False,
+                                  separators=(",", ":"))
+
+
+def item_values(item):
+    if item["attributes_json"]:
+        return json.loads(item["attributes_json"])
+    return {field: item[field] for field in ("base_type", "style", "fit", "size") if item[field]}
+
+
 class Registry:
-    def __init__(self, path):
+    def __init__(self, path, schema=None):
+        self.schema = schema if schema is not None else load_schema()
         self.db = sqlite3.connect(path)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA foreign_keys=ON")
@@ -34,9 +49,13 @@ class Registry:
         """)
         columns = {row["name"] for row in self.db.execute("PRAGMA table_info(items)")}
         with self.db:
-            for column in ("base_type", "style", "fit", "size"):
+            for column in ("base_type", "style", "fit", "size", "attributes_json"):
                 if column not in columns:
                     self.db.execute(f"ALTER TABLE items ADD COLUMN {column} TEXT")
+            for item in self.db.execute("SELECT * FROM items WHERE base_type IS NOT NULL AND attributes_json IS NULL"):
+                values = item_values(item)
+                self.db.execute("UPDATE items SET attributes_json=?,name_key=? WHERE id=?",
+                                (json.dumps(values, ensure_ascii=False), variant_key(values), item["id"]))
         self.pending = {}
         self.counts = Counter()
 
@@ -72,19 +91,11 @@ class Registry:
         tags = tuple(dict.fromkeys(tags))
         if not tags or any(tag not in self.pending for tag in tags):
             raise ValueError("Scan at least one unassigned label first.")
-        values = {field: None for field in ("base_type", "style", "fit", "size")}
+        values = {}
         if attributes is not None:
-            values = {field: " ".join((attributes.get(field) or "").split())
-                      for field in values}
-            for field, label in (("base_type", "base type"), ("style", "style or material"),
-                                 ("size", "size")):
-                if not values[field]:
-                    raise ValueError(f"Choose a {label}.")
-            if values["base_type"].casefold() in ("t-shirt", "tank top") and not values["fit"]:
-                raise ValueError("Choose a fit.")
+            values = self.schema.normalize(attributes)
             name = " · ".join(value for value in values.values() if value)
-            key = "variant:" + json.dumps([value.casefold() for value in values.values()],
-                                          ensure_ascii=False, separators=(",", ":"))
+            key = variant_key(values)
         else:
             name = " ".join((name or "").split())
             key = name.casefold()
@@ -100,10 +111,13 @@ class Registry:
                     raise ValueError("Choose an existing item.")
                 self.db.execute("UPDATE items SET last_used=? WHERE id=?", (now, item_id))
             else:
-                self.db.execute("""INSERT INTO items(name,name_key,last_used,base_type,style,fit,size)
-                    VALUES(?,?,?,?,?,?,?)
+                self.db.execute("""INSERT INTO items(name,name_key,last_used,base_type,style,fit,size,attributes_json)
+                    VALUES(?,?,?,?,?,?,?,?)
                     ON CONFLICT(name_key) DO UPDATE SET last_used=excluded.last_used""",
-                    (name, key, now, *values.values()))
+                    (name, key, now,
+                     *(values.get(field, "") if attributes is not None else None
+                       for field in ("base_type", "style", "fit", "size")),
+                     json.dumps(values, ensure_ascii=False) if attributes is not None else None))
                 item = self.db.execute("SELECT id,name FROM items WHERE name_key=?", (key,)).fetchone()
             self.db.executemany("INSERT INTO labels VALUES(?,?,?,?,?)",
                                 [(tag, item["id"], now, now, self.pending[tag]) for tag in tags])
@@ -119,7 +133,7 @@ class Registry:
         return count
 
 
-def run_app(db_path, on_ready=None, auto_connect=False):
+def run_app(db_path, on_ready=None, auto_connect=False, schema_path=DEFAULT_SCHEMA):
     import gi
     gi.require_version("Gtk", "4.0")
     from gi.repository import Gtk, GLib, Gio, Gdk
@@ -136,29 +150,36 @@ def run_app(db_path, on_ready=None, auto_connect=False):
             self.custom.set_visible(False)
             self.append(self.custom)
             self.values = []
+            self.allow_custom = True
             self.updating = False
             self.on_change = None
             self.dropdown.connect("notify::selected", self.changed)
             self.custom.connect("changed", self.changed)
 
         def value(self):
+            if not self.values and self.allow_custom:
+                return self.custom.get_text().strip()
             index = self.dropdown.get_selected()
             if 1 <= index <= len(self.values):
                 return self.values[index - 1]
-            return self.custom.get_text().strip() if index == len(self.values) + 1 else ""
+            return self.custom.get_text().strip() if self.allow_custom and index == len(self.values) + 1 else ""
 
         def changed(self, *_args):
             if self.updating:
                 return
-            self.custom.set_visible(self.dropdown.get_selected() == len(self.values) + 1)
+            self.dropdown.set_visible(bool(self.values) or not self.allow_custom)
+            self.custom.set_visible(self.allow_custom and
+                                    (not self.values or self.dropdown.get_selected() == len(self.values) + 1))
             if self.on_change:
                 self.on_change()
 
-        def set_options(self, values, preserve=False):
+        def set_options(self, values, preserve=False, allow_custom=True):
             previous = self.value() if preserve else ""
             self.updating = True
             self.values = list(dict.fromkeys(value for value in values if value))
-            self.dropdown.set_model(Gtk.StringList.new(["Choose…", *self.values, "Other…"]))
+            self.allow_custom = allow_custom
+            self.dropdown.set_model(Gtk.StringList.new(["Choose…", *self.values] +
+                                                       (["Other…"] if allow_custom else [])))
             self.custom.set_text("")
             self.dropdown.set_selected(0)
             self.updating = False
@@ -171,17 +192,22 @@ def run_app(db_path, on_ready=None, auto_connect=False):
                 self.dropdown.set_selected(0)
             elif value in self.values:
                 self.dropdown.set_selected(self.values.index(value) + 1)
-            else:
+            elif self.allow_custom:
                 self.custom.set_text(value)
-                self.dropdown.set_selected(len(self.values) + 1)
+                self.dropdown.set_selected(len(self.values) + 1 if self.values else 0)
+            else:
+                self.dropdown.set_selected(0)
             self.updating = False
             self.changed()
 
     class Window(Gtk.ApplicationWindow):
-        def __init__(self, app):
+        def __init__(self, app, schema):
             super().__init__(application=app, title="Tag Desk")
             self.set_default_size(1040, 760)
-            self.registry = Registry(db_path)
+            self.registry = Registry(db_path, schema)
+            self.schema_path = Path(schema_path).resolve()
+            self.variant_choices = {}
+            self.active_base = ""
             self.current = None
             self.process = None
             self.reader_watch = None
@@ -198,6 +224,17 @@ def run_app(db_path, on_ready=None, auto_connect=False):
             self.connect_button = Gtk.Button(label="Connect reader")
             self.connect_button.connect("clicked", self.toggle_reader)
             header.pack_end(self.connect_button)
+            schema_menu = Gtk.MenuButton(label="Schema")
+            self.schema_popover = Gtk.Popover()
+            schema_actions = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6,
+                                    margin_top=8, margin_bottom=8, margin_start=8, margin_end=8)
+            for text, action in (("Edit YAML", self.edit_schema), ("Reload YAML", self.reload_schema)):
+                button = Gtk.Button(label=text)
+                button.connect("clicked", action)
+                schema_actions.append(button)
+            self.schema_popover.set_child(schema_actions)
+            schema_menu.set_popover(self.schema_popover)
+            header.pack_end(schema_menu)
             self.set_titlebar(header)
 
             root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
@@ -232,25 +269,17 @@ def run_app(db_path, on_ready=None, auto_connect=False):
 
             right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
             right.set_margin_start(20)
-            self.suggestions = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
             self.item_cards = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE,
                 homogeneous=True, row_spacing=12, column_spacing=12,
                 min_children_per_line=1, max_children_per_line=3)
             self.item_buttons = {}
-            self.suggestions.append(Gtk.ScrolledWindow(child=self.item_cards,
+            right.append(Gtk.ScrolledWindow(child=self.item_cards,
                 hscrollbar_policy=Gtk.PolicyType.NEVER, min_content_height=150,
                 max_content_height=300, propagate_natural_height=True))
-            right.append(self.suggestions)
             self.new_item = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
             self.fields = Gtk.Grid(column_spacing=12, row_spacing=12, column_homogeneous=True)
             self.base_choice = Choice("Base type")
-            self.style_choice = Choice("Style")
-            self.fit_choice = Choice("Fit")
-            self.size_choice = Choice("Size")
-            self.fields.attach(self.base_choice, 0, 0, 1, 1)
-            self.fields.attach(self.style_choice, 1, 0, 1, 1)
-            self.fields.attach(self.fit_choice, 0, 1, 1, 1)
-            self.fields.attach(self.size_choice, 1, 1, 1, 1)
+            self.fields.attach(self.base_choice, 0, 0, 2, 1)
             self.base_choice.on_change = self.base_changed
             self.new_item.append(self.fields)
             self.save_button = Gtk.Button(label="Save item", css_classes=["suggested-action"])
@@ -259,7 +288,8 @@ def run_app(db_path, on_ready=None, auto_connect=False):
             right.append(self.new_item)
             self.notice = Gtk.Label(label="", xalign=0, wrap=True)
             right.append(self.notice)
-            main.set_end_child(right)
+            main.set_end_child(Gtk.ScrolledWindow(child=right,
+                hscrollbar_policy=Gtk.PolicyType.NEVER, min_content_height=240))
 
             activity = Gtk.Expander(label="Log")
             self.activity = Gtk.TextView(editable=False, cursor_visible=False, monospace=True)
@@ -308,35 +338,67 @@ def run_app(db_path, on_ready=None, auto_connect=False):
             self.add_card.connect("clicked", self.show_new_item)
             self.add_card.set_sensitive(bool(self.registry.pending))
             self.item_cards.insert(self.add_card, -1)
-            self.base_choice.set_options(self.options("base_type", ["T-shirt", "Tank top", "Pendant"]),
-                                         preserve=True)
+            self.refresh_base_options()
+
+        def refresh_base_options(self):
+            schema = self.registry.schema
+            choices = list(schema.types)
+            if schema.allow_custom_types:
+                choices = self.options("base_type", choices)
+            self.base_choice.set_options(choices, preserve=True,
+                                         allow_custom=schema.allow_custom_types)
 
         def options(self, field, defaults, base=None):
             values = list(defaults)
             for item in self.catalog:
-                if base is None or (item["base_type"] or "").casefold() == base.casefold():
-                    if item[field] and item[field] not in values:
-                        values.append(item[field])
+                attributes = item_values(item)
+                if base is None or attributes.get("base_type", "").casefold() == base.casefold():
+                    if attributes.get(field) and attributes[field] not in values:
+                        values.append(attributes[field])
             return values
 
         def base_changed(self):
+            self.notice.set_text("")
             base = self.base_choice.value()
-            clothing = base.casefold() in ("t-shirt", "tank top")
-            pendant = base.casefold() == "pendant"
-            self.style_choice.title.set_text("Material" if pendant else "Style")
-            self.style_choice.dropdown.update_property(
-                [Gtk.AccessibleProperty.LABEL], ["Material" if pendant else "Style"])
-            styles = ["Plastic"] if pendant else ["Logo", "Acaphella"] if clothing else []
-            self.style_choice.set_options(self.options("style", styles, base))
-            self.fit_choice.set_visible(bool(base) and not pendant)
-            self.fields.remove(self.size_choice)
-            self.fields.attach(self.size_choice, 0 if pendant else 1, 1, 2 if pendant else 1, 1)
-            self.fit_choice.title.set_text("Fit" if clothing else "Fit (optional)")
-            self.fit_choice.set_options(self.options("fit", ["Mens", "Womens", "Unisex"], base))
-            sizes = ["Small", "Medium", "Large"] if pendant else ["XS", "S", "M", "L", "XL", "XXL"] if clothing else []
-            self.size_choice.set_options(self.options("size", sizes, base))
-            for choice in (self.style_choice, self.fit_choice, self.size_choice):
-                choice.set_sensitive(bool(base))
+            previous = {field: choice.value() for field, choice in self.variant_choices.items()}
+            if base.casefold() != self.active_base.casefold():
+                previous = {}
+            self.active_base = base
+            for choice in self.variant_choices.values():
+                self.fields.remove(choice)
+            self.variant_choices = {}
+            specs = self.registry.schema.fields(base)
+            for index, (field, spec) in enumerate(specs.items()):
+                title = spec["label"] + (" (optional)" if not spec["required"] else "")
+                choice = Choice(title)
+                choices = self.options(field, spec["choices"], base) if spec["allow_custom"] else spec["choices"]
+                choice.set_options(choices, allow_custom=spec["allow_custom"])
+                choice.set_value(previous.get(field, ""))
+                choice.on_change = lambda: self.notice.set_text("")
+                self.variant_choices[field] = choice
+                span = 2 if index == len(specs) - 1 and len(specs) % 2 else 1
+                self.fields.attach(choice, index % 2, 1 + index // 2, span, 1)
+
+        def edit_schema(self, _button):
+            self.schema_popover.popdown()
+            try:
+                Gio.AppInfo.launch_default_for_uri(self.schema_path.as_uri(), None)
+            except GLib.Error as error:
+                self.notice.set_text(str(error))
+
+        def reload_schema(self, _button=None):
+            self.schema_popover.popdown()
+            try:
+                schema = load_schema(self.schema_path)
+            except ValueError as error:
+                self.notice.set_text(str(error))
+                self.log(str(error))
+                return False
+            self.registry.schema = schema
+            self.refresh_base_options()
+            self.notice.set_text("Item schema reloaded.")
+            self.log(f"Reloaded schema: {self.schema_path}")
+            return True
 
         def reset_form(self):
             self.base_choice.set_value("")
@@ -388,9 +450,7 @@ def run_app(db_path, on_ready=None, auto_connect=False):
 
         def save_new_item(self, _widget):
             self.assign(attributes={"base_type": self.base_choice.value(),
-                "style": self.style_choice.value(),
-                "fit": self.fit_choice.value() if self.fit_choice.get_visible() else "",
-                "size": self.size_choice.value()})
+                **{field: choice.value() for field, choice in self.variant_choices.items()}})
 
         def assign(self, name=None, *, item_id=None, attributes=None):
             tags = tuple(self.registry.pending)
@@ -513,7 +573,30 @@ def run_app(db_path, on_ready=None, auto_connect=False):
     def activate(application):
         window = application.get_active_window()
         if window is None:
-            window = Window(application)
+            try:
+                schema = load_schema(schema_path)
+            except ValueError as error:
+                dialog = Gtk.MessageDialog(application=application, modal=True,
+                    message_type=Gtk.MessageType.ERROR, buttons=Gtk.ButtonsType.CLOSE,
+                    text="Could not load item schema", secondary_text=str(error))
+                dialog.add_button("Edit YAML", Gtk.ResponseType.APPLY)
+                dialog.add_button("Retry", Gtk.ResponseType.ACCEPT)
+                def respond(widget, response):
+                    if response == Gtk.ResponseType.APPLY:
+                        try:
+                            Gio.AppInfo.launch_default_for_uri(Path(schema_path).resolve().as_uri(), None)
+                        except GLib.Error as open_error:
+                            widget.set_property("secondary-text", str(open_error))
+                        return
+                    widget.destroy()
+                    if response == Gtk.ResponseType.ACCEPT:
+                        activate(application)
+                    else:
+                        application.quit()
+                dialog.connect("response", respond)
+                dialog.present()
+                return
+            window = Window(application, schema)
         window.present()
         if on_ready:
             GLib.timeout_add(300, lambda: on_ready(window) or False)
@@ -527,5 +610,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--database", type=Path, default=ROOT / "tag-desk.sqlite3")
     parser.add_argument("--connect", action="store_true", help="Connect the reader when the app opens.")
+    parser.add_argument("--schema", type=Path, default=DEFAULT_SCHEMA,
+                        help="YAML file defining item types and fields (default: items.yaml).")
     args = parser.parse_args()
-    raise SystemExit(run_app(args.database, auto_connect=args.connect))
+    raise SystemExit(run_app(args.database, auto_connect=args.connect, schema_path=args.schema))

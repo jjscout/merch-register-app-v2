@@ -9,5 +9,4 @@ venv/
 *.db-*
 *.csv
 *.log
-tag-desk-empty.png
-tag-desk-suggestion.png
+tag-desk-*.png

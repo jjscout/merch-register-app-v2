@@ -3,12 +3,14 @@ import argparse
 from pathlib import Path
 import tempfile
 
+import yaml
+
 import tag_desk
 import gi
 gi.require_version('Gtk', '4.0')
 from gi.repository import Gtk, GLib
 
-A, B, C, D, E, F = [f'E200{i:020X}' for i in range(1, 7)]
+A, B, C, D, E, F, G = [f'E200{i:020X}' for i in range(1, 8)]
 errors = []
 
 
@@ -23,10 +25,10 @@ def screenshot(window, name):
 
 def fill(window, base, style, fit, size):
     window.base_choice.set_value(base)
-    window.style_choice.set_value(style)
+    window.variant_choices['style'].set_value(style)
     if fit:
-        window.fit_choice.set_value(fit)
-    window.size_choice.set_value(size)
+        window.variant_choices['fit'].set_value(fit)
+    window.variant_choices['size'].set_value(size)
 
 
 def stage(window, callback):
@@ -51,9 +53,9 @@ def ready(window):
         window.on_tag(A)
         window.on_tag(B)
         assert window.base_choice.value() == 'T-shirt'
-        assert window.style_choice.value() == 'Logo'
-        assert window.fit_choice.value() == 'Mens'
-        assert window.size_choice.value() == 'L'
+        assert window.variant_choices['style'].value() == 'Logo'
+        assert window.variant_choices['fit'].value() == 'Mens'
+        assert window.variant_choices['size'].value() == 'L'
         assert len(window.registry.pending) == 2
         stage(window, clothing)
     except Exception as error:
@@ -83,8 +85,8 @@ def cards(window):
     window.on_tag(E)
     window.add_card.emit('clicked')
     fill(window, 'Pendant', 'Plastic', '', 'Small')
-    assert window.style_choice.title.get_text() == 'Material'
-    assert not window.fit_choice.get_visible()
+    assert window.variant_choices['style'].title.get_text() == 'Material'
+    assert 'fit' not in window.variant_choices
     stage(window, pendant)
 
 
@@ -111,8 +113,37 @@ def pendant(window):
     assert len(window.registry.labels()) == 6
     assert 'Mug' in window.base_choice.values
     window.base_choice.set_value('Mug')
-    assert 'Ceramic' in window.style_choice.values
-    assert 'One size' in window.size_choice.values
+    assert 'Ceramic' in window.variant_choices['style'].values
+    assert 'One size' in window.variant_choices['size'].values
+    window.on_tag(G)
+    window.add_card.emit('clicked')
+    fill(window, 'T-shirt', 'Logo', 'Mens', 'L')
+    original = window.schema_path.read_text()
+    window.schema_path.write_text('types: [')
+    assert not window.reload_schema()
+    assert window.registry.pending == {G: 1}
+    assert window.variant_choices['style'].value() == 'Logo'
+    updated = yaml.safe_load(original)
+    updated['types']['T-shirt']['fields'] = {
+        **updated['types']['T-shirt']['fields'],
+        'color': {'label': 'Color', 'choices': ['Black', 'White'], 'allow_custom': False}}
+    window.schema_path.write_text(yaml.safe_dump(updated, sort_keys=False))
+    assert window.reload_schema()
+    assert window.base_choice.value() == 'T-shirt'
+    assert window.variant_choices['size'].value() == 'L'
+    assert 'color' in window.variant_choices
+    assert not window.variant_choices['color'].allow_custom
+    window.save_new_item(None)
+    assert G in window.registry.pending  # The new required field must be completed.
+    window.variant_choices['color'].set_value('Black')
+    stage(window, finish_schema)
+
+
+def finish_schema(window):
+    screenshot(window, 'tag-desk-yaml-field.png')
+    window.save_new_item(None)
+    assert len(window.registry.labels()) == 7
+    assert window.catalog[0]['name'] == 'T-shirt · Logo · Mens · L · Black'
     for _ in range(255):
         window.log('Log buffer limit check')
     assert window.activity.get_buffer().get_line_count() <= 250
@@ -125,7 +156,9 @@ args = parser.parse_args()
 with tempfile.TemporaryDirectory() as folder:
     output_folder = args.screenshots or Path(folder)
     output_folder.mkdir(parents=True, exist_ok=True)
-    tag_desk.run_app(Path(folder) / 'test.sqlite3', on_ready=ready)
+    schema_path = Path(folder) / 'items.yaml'
+    schema_path.write_text(tag_desk.DEFAULT_SCHEMA.read_text())
+    tag_desk.run_app(Path(folder) / 'test.sqlite3', on_ready=ready, schema_path=schema_path)
 if errors:
     raise errors[0]
-print('UI checks passed: structured clothing and pendant forms, custom choices, batch cards, draft preservation, and drop/rescan.')
+print('UI checks passed: schema-driven fields, live reload, rejected invalid reload, draft preservation, strict choices and batch assignment.')

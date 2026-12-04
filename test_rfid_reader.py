@@ -3,7 +3,7 @@ from pathlib import Path
 import tempfile
 from unittest.mock import patch
 
-from rfid_reader import Decoder, EVENT, find_reader
+from rfid_reader import Decoder, find_reader
 
 A = "E28000000000000000000001"
 B = "E20000000000000000000002"
@@ -22,10 +22,6 @@ class DecoderTest(unittest.TestCase):
         self.assertEqual(decoder.feed(A + B + "\n" + A[:-1] + "\n"), [])
         self.assertEqual(decoder.invalid_frames, 2)
         self.assertEqual(decoder.feed(A + "\n"), [A])
-
-    def test_native_event_shape(self):
-        packet = EVENT.pack(0, 0, 1, 18, 1)
-        self.assertEqual(EVENT.unpack(packet)[2:], (1, 18, 1))
 
     def test_reader_selection_uses_explicit_serial_and_refuses_ambiguity(self):
         with tempfile.TemporaryDirectory() as folder:

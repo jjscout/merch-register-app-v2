@@ -1,16 +1,50 @@
-"""Run with: python3 -m unittest discover -s outputs -p test_tag_desk.py"""
 from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
 
 from tag_desk import Registry
+from item_schema import ItemSchema
 
 A = "E28000000000000000000001"
 B = "E20000000000000000000002"
 
 
 class RegistryTest(unittest.TestCase):
+    def test_schema_fields_persist_without_fixed_sql_columns_and_order_does_not_duplicate(self):
+        fields = {'color': {'choices': ['Black']}, 'size': {'choices': ['S']}}
+        schema = ItemSchema({'types': {'Sticker': {'fields': fields}}})
+        registry = Registry(':memory:', schema)
+        registry.receive(A)
+        registry.assign_many([A], attributes={'base_type': 'Sticker', 'color': 'Black', 'size': 'S'})
+        registry.schema = ItemSchema({'types': {'Sticker': {'fields': dict(reversed(list(fields.items())))}}})
+        registry.receive(B)
+        registry.assign_many([B], attributes={'base_type': 'Sticker', 'color': 'Black', 'size': 'S'})
+        self.assertEqual(len(registry.items()), 1)
+        self.assertIn('"color": "Black"', registry.items()[0]['attributes_json'])
+        self.assertEqual(len(registry.labels()), 2)
+        registry.db.close()
+
+    def test_old_structured_keys_migrate_and_reuse_existing_variant(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'old.sqlite3'
+            registry = Registry(path)
+            registry.receive(A)
+            attributes = {'base_type': 'T-shirt', 'style': 'Logo', 'fit': 'Mens', 'size': 'L'}
+            registry.assign_many([A], attributes=attributes)
+            item_id = registry.items()[0]['id']
+            registry.db.execute('UPDATE items SET attributes_json=NULL,name_key=?',
+                                ('variant:["t-shirt","logo","mens","l"]',))
+            registry.db.commit()
+            registry.db.close()
+            registry = Registry(path)
+            registry.receive(B)
+            registry.assign_many([B], attributes=attributes)
+            self.assertEqual(len(registry.items()), 1)
+            self.assertEqual(registry.items()[0]['id'], item_id)
+            self.assertEqual(len(registry.labels()), 2)
+            registry.db.close()
+
     def test_structured_clothing_and_pendant_variants(self):
         registry = Registry(":memory:")
         examples = [

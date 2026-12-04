@@ -10,20 +10,20 @@ For example:
 - Tank top → Acaphella → Womens → S
 - Pendant → Plastic → Small (no fit field)
 
-The fields offer common choices and an **Other…** option. Custom choices are remembered after saving. Identical variants reuse the same item; size or fit differences create separate cards. Older free-text items remain available and existing databases are migrated without renaming their items.
+The default fields offer common choices and an **Other…** option. Custom choices are remembered after saving. Identical variants reuse the same item; size or fit differences create separate cards. Older free-text items remain available and existing databases are migrated without renaming their items.
 
 If the wrong labels enter the batch, **Drop unassigned** clears it so you can rescan the correct labels. Dropped labels are not blacklisted. Saved assignments remain in the local database.
 
 ## Requirements
 
 - Linux; tested on Pop!_OS with Python 3.12 and GTK 4.14.
-- Python 3.9 or newer, PyGObject, GTK 4, and `pkexec`.
+- Python 3.9 or newer, PyGObject, GTK 4, PyYAML, and `pkexec`.
 - The tested WCH USB HID RFID reader (`1a86:e229`).
 
 On Ubuntu or Pop!_OS, install the system packages:
 
 ```bash
-sudo apt install python3 python3-gi gir1.2-gtk-4.0 pkexec
+sudo apt install python3 python3-gi python3-yaml gir1.2-gtk-4.0 pkexec
 ```
 
 No pip packages or web server are required. SQLite comes with Python.
@@ -51,6 +51,46 @@ To keep using a database from an earlier installation, pass its path to the inst
 ```bash
 python3 install_desktop.py --database /absolute/path/to/inventory.sqlite3
 ```
+
+## Configure item types and fields
+
+Edit **`items.yaml`** beside the app, or use **Schema → Edit YAML**. Save the file and choose **Schema → Reload YAML** to update the form without reconnecting the reader. Reload preserves the current scanned batch and compatible field selections. Invalid YAML shows an error and leaves the working schema in place.
+
+Each type defines its own fields. For example, this adds a fixed-list color field to a sticker type:
+
+```yaml
+allow_custom_types: false
+types:
+  Sticker:
+    fields:
+      color:
+        label: Color
+        choices: [Black, White, Red]
+        allow_custom: false
+      size:
+        choices: [Small, Large]
+      note:
+        required: false
+```
+
+- Field order controls the form and generated card name.
+- Field IDs such as `color` are stored with each item. Keep IDs stable; change `label` to rename a field in the UI.
+- `required` defaults to `true`.
+- `allow_custom` defaults to `true`. Set it to `false` to restrict a field to its configured choices.
+- A field without choices is a text entry. Optional empty fields are omitted from the item name.
+- `allow_custom_types` controls whether users may enter a type through **Other…**.
+- `default_fields` defines the fields for custom types. The supplied file uses a YAML anchor to share clothing fields between T-shirt and Tank top.
+- Numeric choices are accepted. Quote values such as `"yes"`, `"no"`, `"on"`, and `"off"` to prevent YAML from interpreting them as booleans.
+
+Existing cards remain usable when the schema changes. Saved items are not renamed or stripped of previous attributes. New schema fields are stored in SQLite as attributes, so adding fields does not require database-column changes. Variant identity uses field IDs and values, independent of field order.
+
+To use a different file:
+
+```bash
+python3 tag_desk.py --schema /absolute/path/to/items.yaml --connect
+```
+
+The launcher installer also accepts `--schema /absolute/path/to/items.yaml`, together with `--database` if needed.
 
 ## Reader selection and limits
 
@@ -95,6 +135,8 @@ To keep rendered UI screenshots, add `--screenshots /path/to/screenshots`.
 ## Files
 
 - `tag_desk.py`: GTK interface, item registry, and SQLite storage.
+- `items.yaml`: editable item types, fields, choices, and validation settings.
+- `item_schema.py`: YAML loading and field validation.
 - `rfid_bridge.py`: reader process that emits scan events to the desktop app.
 - `rfid_reader.py`: device discovery, privilege dropping, and input decoding.
 - `install_desktop.py`: optional application-menu launcher installer.
