@@ -1,0 +1,78 @@
+"""Run with: python3 -m unittest discover -s outputs -p test_tag_desk.py"""
+from pathlib import Path
+import tempfile
+import unittest
+
+from tag_desk import Registry
+
+A = "E28000000000000000000001"
+B = "E20000000000000000000002"
+
+
+class RegistryTest(unittest.TestCase):
+    def test_registration_reuse_repeats_and_restart(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "items.sqlite3"
+            registry = Registry(path)
+            registry.receive(A)
+            registry.receive(A)
+            self.assertEqual(registry.pending, {A: 2})
+            self.assertEqual(registry.assign(A, "  USB   cable  "), "USB cable")
+            registry.receive(B)
+            registry.assign(B, "usb CABLE")
+            self.assertEqual(len(registry.items()), 1)
+            self.assertEqual(len(registry.labels()), 2)
+            registry.receive(A)
+            self.assertEqual(registry.pending, {})
+            self.assertEqual(registry.lookup(A)["reads"], 3)
+            registry.db.close()
+            registry = Registry(path)
+            self.assertEqual(registry.lookup(B)["name"], "USB cable")
+            self.assertEqual(len(registry.labels()), 2)
+            registry.db.close()
+
+    def test_incomplete_input_and_empty_names_do_not_create_items(self):
+        registry = Registry(":memory:")
+        for tag in (A[:-1], A + B, "hello"):
+            with self.assertRaises(ValueError):
+                registry.receive(tag)
+        registry.receive(A)
+        with self.assertRaises(ValueError):
+            registry.assign(A, "  ")
+        self.assertEqual(registry.items(), [])
+        self.assertIn(A, registry.pending)
+        registry.db.close()
+
+    def test_bulk_assignment_is_atomic_and_uses_one_name(self):
+        registry = Registry(":memory:")
+        registry.receive(A)
+        registry.receive(A)
+        registry.receive(B)
+        with self.assertRaises(ValueError):
+            registry.assign_many([A, "not-pending"], "USB cable")
+        self.assertEqual(registry.items(), [])
+        self.assertEqual(len(registry.pending), 2)
+        registry.assign_many([A, B], "USB cable")
+        self.assertEqual(len(registry.items()), 1)
+        self.assertEqual({row["name"] for row in registry.labels()}, {"USB cable"})
+        self.assertEqual(registry.lookup(A)["reads"], 2)
+        self.assertFalse(registry.pending)
+        registry.db.close()
+
+    def test_drop_only_clears_pending_and_allows_immediate_rescan(self):
+        registry = Registry(":memory:")
+        registry.receive(A)
+        registry.assign(A, "USB cable")
+        registry.receive(B)
+        registry.receive(B)
+        self.assertEqual(registry.drop_pending(), 1)
+        self.assertEqual(registry.lookup(A)["name"], "USB cable")
+        self.assertEqual(len(registry.items()), 1)
+        registry.receive(B)
+        self.assertEqual(registry.pending, {B: 1})
+        self.assertEqual(registry.counts[B], 1)
+        registry.db.close()
+
+
+if __name__ == "__main__":
+    unittest.main()
